@@ -1,0 +1,540 @@
+name: OpFlex CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+.[0-9]+"
+      - "[0-9]+.[0-9]+.[0-9]+.[0-9]+-opflex-build-base"
+
+permissions:
+  contents: read
+
+env:
+  CICD_COMMIT: 93ea38f215c3952cb38b6251919d02fb872feb0c
+  CI_IMAGE_WORKFLOW: opflex-images.yml
+  GHA_PLATFORM: linux/amd64
+  DOCKER_BUILDKIT: "1"
+
+jobs:
+  unit-tests:
+    name: OpFlex unit tests
+    if: >-
+      (github.event_name == 'pull_request' ||
+       (github.event_name == 'push' &&
+        github.event.deleted == false &&
+        startsWith(github.ref, 'refs/heads/')))
+    concurrency:
+      group: ${{ format('opflex-tests-{0}', github.event.pull_request.number || github.ref) }}
+      cancel-in-progress: true
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      UT_ARTIFACT_DIR: ut-artifacts
+
+    steps:
+      - name: Check out test source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Java 11 for Genie
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "11"
+          cache: maven
+          cache-dependency-path: genie/pom.xml
+
+      - name: Install unit test dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "${UT_ARTIFACT_DIR}"
+          {
+            sudo apt-get update
+            sudo apt-get install -y build-essential autoconf automake libtool pkg-config \
+              libssl-dev libuv1-dev libboost-all-dev rapidjson-dev maven lcov cmake \
+              libunbound8 libunbound-dev libnetfilter-conntrack-dev libcurl4-openssl-dev
+            bash -e ./.travis/install-dependencies.sh
+            sudo sysctl -w net.ipv6.conf.all.disable_ipv6=0
+          } 2>&1 | tee "${UT_ARTIFACT_DIR}/dependencies.log"
+
+      - name: Build and run unit tests
+        id: tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "${UT_ARTIFACT_DIR}"
+          bash ./.travis/travis-build.sh 2>&1 | tee "${UT_ARTIFACT_DIR}/tests.log"
+
+      - name: Summarize unit tests and collect coverage
+        if: always()
+        shell: bash
+        env:
+          UNIT_TEST_RESULT: ${{ steps.tests.outcome }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "${UT_ARTIFACT_DIR}"
+          {
+            echo "### OpFlex unit tests"
+            echo
+            # Markdown backticks are literal in this printf format.
+            # shellcheck disable=SC2016
+            printf 'Tested commit: `%s`\n\n' "${GITHUB_SHA}"
+            # Markdown backticks are literal in this printf format.
+            # shellcheck disable=SC2016
+            printf 'Test result: `%s`\n\n' "${UNIT_TEST_RESULT}"
+            if [[ -d libopflex && -d agent-ovs ]] && command -v lcov >/dev/null; then
+              if lcov --capture --directory libopflex --directory agent-ovs \
+                --output-file "${UT_ARTIFACT_DIR}/coverage-all.info" \
+                >"${UT_ARTIFACT_DIR}/coverage.log" 2>&1; then
+                if lcov --summary "${UT_ARTIFACT_DIR}/coverage-all.info" \
+                  >>"${UT_ARTIFACT_DIR}/coverage.log" 2>&1; then
+                  echo 'Coverage captured; see coverage-all.info and coverage.log in the artifact.'
+                else
+                  echo 'Coverage captured, but its summary failed; see coverage.log.'
+                fi
+              else
+                echo 'Coverage could not be collected; see coverage.log in the artifact.'
+              fi
+            else
+              echo 'Coverage is unavailable because setup did not complete.'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload unit test logs and coverage
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: opflex-unit-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ut-artifacts/
+            libopflex/**/*.log
+            libopflex/**/*.trs
+            agent-ovs/**/*.log
+            agent-ovs/**/*.trs
+            genie/target/libmodelgbp/config.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  validate-source:
+    name: Validate release tag
+    env:
+      SOURCE_BRANCH: ${{ vars.SOURCE_BRANCH || 'master' }}
+      UPSTREAM_ID: ${{ vars.UPSTREAM_ID }}
+      SKIP_CICD_STATUS: ${{ vars.SKIP_CICD_STATUS || 'true' }}
+      EXPECTED_OPFLEX_BASE_DIGEST: ${{ vars.MASTER_OPFLEX_BASE_DIGEST }}
+    if: github.event_name == 'push' && github.event.deleted == false && github.repository == 'noironetworks/opflex' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      opflex-commit: ${{ steps.source.outputs.opflex_commit }}
+      date-tag: ${{ steps.source.outputs.date_tag }}
+      release-tag: ${{ steps.source.outputs.release_tag }}
+      operation: ${{ steps.source.outputs.operation }}
+      base-digest: ${{ steps.source.outputs.base_digest }}
+      tag-object: ${{ steps.source.outputs.tag_object }}
+      upstream-id: ${{ steps.source.outputs.upstream_id }}
+      skip-status: ${{ steps.source.outputs.skip_status }}
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate annotated tag and branch head
+        id: source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          release_tag="${GITHUB_REF_NAME}"
+          operation=runtime
+          if [[ "${release_tag}" == *-opflex-build-base ]]; then
+            operation=base
+            release_tag="${release_tag%-opflex-build-base}"
+          fi
+          [[ "${release_tag}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::Release tag must have form N.N.N.N"; exit 1;
+          }
+          [[ "${UPSTREAM_ID}" =~ ^[0-9a-f]+$ ]] || {
+            echo "::error::UPSTREAM_ID must be a lowercase hex id"; exit 1;
+          }
+          [[ "${SKIP_CICD_STATUS}" == "true" || "${SKIP_CICD_STATUS}" == "false" ]] || {
+            echo "::error::SKIP_CICD_STATUS must be true or false"; exit 1;
+          }
+          tag_ref="refs/tags/${GITHUB_REF_NAME}"
+          git fetch --force --no-tags origin \
+            "+${tag_ref}:${tag_ref}" \
+            "+refs/heads/${SOURCE_BRANCH}:refs/remotes/origin/${SOURCE_BRANCH}"
+          [[ "$(git cat-file -t "${tag_ref}")" == "tag" ]] || {
+            echo "::error::Release tag must be annotated"; exit 1;
+          }
+          commit="$(git rev-parse "${tag_ref}^{commit}")"
+          [[ "${commit}" == "$(git rev-parse HEAD)" ]] || {
+            echo "::error::Release tag moved after this run was queued"; exit 1;
+          }
+          [[ "${commit}" == "$(git rev-parse "refs/remotes/origin/${SOURCE_BRANCH}")" ]] || {
+            echo "::error::Release tag must point to current ${SOURCE_BRANCH} head"; exit 1;
+          }
+          if [[ "${operation}" == runtime ]]; then
+            [[ "${EXPECTED_OPFLEX_BASE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+              echo '::error::Runtime requires the approved existing base digest'; exit 1;
+            }
+          else
+            EXPECTED_OPFLEX_BASE_DIGEST=""
+          fi
+          tag_object="$(git rev-parse "${tag_ref}")"
+          date_tag="$(TZ=UTC git for-each-ref --format='%(taggerdate:format-local:%m%d%y)' "${tag_ref}")"
+          [[ "${tag_object}" =~ ^[0-9a-f]{40}$ && "${date_tag}" =~ ^[0-9]{6}$ ]] || {
+            echo "::error::Cannot resolve annotated tag identity and date"; exit 1;
+          }
+          {
+            echo "release_tag=${release_tag}"
+            echo "operation=${operation}"
+            echo "base_digest=${EXPECTED_OPFLEX_BASE_DIGEST}"
+            echo "opflex_commit=${commit}"
+            echo "tag_object=${tag_object}"
+            echo "upstream_id=${UPSTREAM_ID}"
+            echo "skip_status=${SKIP_CICD_STATUS}"
+            echo "date_tag=${date_tag}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-base:
+    name: Build and publish opflex-build-base
+    needs: [validate-source]
+    if: needs.validate-source.outputs.operation == 'base'
+    concurrency:
+      group: ${{ format('opflex-base-{0}', needs.validate-source.outputs.release-tag) }}
+      cancel-in-progress: false
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      quay-digest: ${{ steps.publish.outputs.quay_digest }}
+    env:
+      TRAVIS_COMMIT: ${{ needs.validate-source.outputs.opflex-commit }}
+      TRAVIS_TAG: ${{ needs.validate-source.outputs.release-tag }}
+      TRAVIS_BUILD_NUMBER: ${{ github.run_number }}
+      TRAVIS_REPO_SLUG: ${{ github.repository }}
+      GHA_TRIGGER_TAG: ${{ github.ref_name }}
+      CI_EXPECTED_TAG_OBJECT: ${{ needs.validate-source.outputs.tag-object }}
+      GHA_DATE_TAG: ${{ needs.validate-source.outputs.date-tag }}
+      UPSTREAM_ID: ${{ needs.validate-source.outputs.upstream-id }}
+      GHA_OPFLEX_BUILD_PHASE: base
+      CI_ARTIFACT_DIR: ci-artifacts
+      CI_EVIDENCE_MODE: prepared-v1
+      CI_SCAN_POLICY: advisory
+
+    steps:
+      - name: Check out validated source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.validate-source.outputs.opflex-commit }}
+          persist-credentials: false
+
+      - name: Clone CICD scripts
+        id: cicd
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cicd_dir="${RUNNER_TEMP}/cicd"
+          [[ "${CICD_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::CICD_COMMIT must pin a reviewed full commit SHA"; exit 1;
+          }
+          git init --quiet "${cicd_dir}"
+          git -C "${cicd_dir}" remote add origin https://github.com/noironetworks/cicd.git
+          git -C "${cicd_dir}" fetch --depth=1 origin "${CICD_COMMIT}"
+          git -C "${cicd_dir}" checkout --quiet --detach FETCH_HEAD
+          [[ "$(git -C "${cicd_dir}" rev-parse HEAD)" == "${CICD_COMMIT}" ]] || {
+            echo "::error::CICD checkout does not match reviewed pin"; exit 1;
+          }
+          cicd_release="$(sed -nE 's/^RELEASE_TAG="([^"]+)"/\1/p' "${cicd_dir}/travis/globals.sh")"
+          [[ "${cicd_release}" == "${TRAVIS_TAG}" ]] || {
+            echo "::error::CICD release ${cicd_release} does not match ${TRAVIS_TAG}"; exit 1;
+          }
+          echo "CICD_DIR=${cicd_dir}" >> "${GITHUB_ENV}"
+          echo "DOCKER_CONFIG=${RUNNER_TEMP}/opflex-docker-config" >> "${GITHUB_ENV}"
+          echo "QUAY_NOIRO_DOCKER_CONFIG=${RUNNER_TEMP}/opflex-quay-noiro-docker-config" >> "${GITHUB_ENV}"
+
+      - name: Verify this is the latest release run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 "${CICD_DIR}/travis/image_publication.py" check-current
+
+      - name: Authenticate to image registries
+        shell: bash
+        env:
+          QUAY_USERNAME: ${{ secrets.QUAY_NOIROLABS_USERNAME }}
+          QUAY_TOKEN: ${{ secrets.QUAY_NOIROLABS_TOKEN }}
+          QUAY_NOIRO_USERNAME: ${{ secrets.QUAY_NOIRO_USERNAME }}
+          QUAY_NOIRO_TOKEN: ${{ secrets.QUAY_NOIRO_TOKEN }}
+          DOCKER_USERNAME: ${{ secrets.DOCKER_NOIRO_USERNAME }}
+          DOCKER_TOKEN: ${{ secrets.DOCKER_NOIRO_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          : "${QUAY_USERNAME:?}" "${QUAY_TOKEN:?}" "${QUAY_NOIRO_USERNAME:?}" \
+            "${QUAY_NOIRO_TOKEN:?}" "${DOCKER_USERNAME:?}" "${DOCKER_TOKEN:?}"
+          install -d -m 700 "${DOCKER_CONFIG}" "${QUAY_NOIRO_DOCKER_CONFIG}"
+          printf '%s' "${QUAY_TOKEN}" | docker login quay.io \
+            --username "${QUAY_USERNAME}" --password-stdin
+          printf '%s' "${DOCKER_TOKEN}" | docker login docker.io \
+            --username "${DOCKER_USERNAME}" --password-stdin
+          printf '%s' "${QUAY_NOIRO_TOKEN}" | DOCKER_CONFIG="${QUAY_NOIRO_DOCKER_CONFIG}" \
+            docker login quay.io --username "${QUAY_NOIRO_USERNAME}" --password-stdin
+
+      - name: Build and publish base through CICD
+        id: publish
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "${CI_ARTIFACT_DIR}"
+          SKIP_CICD_STATUS=true "${CICD_DIR}/travis/build-push-opflex-images.sh" \
+            2>&1 | tee "${CI_ARTIFACT_DIR}/build-and-publish-base.log"
+          reference="quay.io/noirolabs/opflex-build-base:${TRAVIS_TAG}.${UPSTREAM_ID}"
+          digest="$(jq -er --arg reference "${reference}" \
+            '.references[] | select(.reference == $reference) | .digest' \
+            "${CI_ARTIFACT_DIR}/publication/opflex-build-base.json")"
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::Cannot resolve published opflex-build-base digest"; exit 1;
+          }
+          echo "quay_digest=${digest}" >> "${GITHUB_OUTPUT}"
+          printf 'opflex_build_base_digest=%s\n' "${digest}" > "${CI_ARTIFACT_DIR}/opflex-build-base-digest.txt"
+
+      - name: Upload base build logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: opflex-base-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Remove registry credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -f -- "${RUNNER_TEMP}/opflex-docker-config/config.json" \
+            "${RUNNER_TEMP}/opflex-quay-noiro-docker-config/config.json"
+
+  build-runtime:
+    name: Build and publish opflex-build and opflex
+    needs: [validate-source]
+    if: needs.validate-source.outputs.operation == 'runtime'
+    concurrency:
+      group: ${{ format('opflex-runtime-{0}', needs.validate-source.outputs.release-tag) }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      status-artifact: ${{ steps.evidence.outputs.prepared == 'true' && steps.logs.outputs.artifact-id && format('opflex-runtime-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+      evidence-run-attempt: ${{ github.run_attempt }}
+    env:
+      TRAVIS_COMMIT: ${{ needs.validate-source.outputs.opflex-commit }}
+      TRAVIS_TAG: ${{ needs.validate-source.outputs.release-tag }}
+      TRAVIS_BUILD_NUMBER: ${{ github.run_number }}
+      TRAVIS_REPO_SLUG: ${{ github.repository }}
+      TRAVIS_JOB_WEB_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      GHA_TRIGGER_TAG: ${{ github.ref_name }}
+      CI_EXPECTED_TAG_OBJECT: ${{ needs.validate-source.outputs.tag-object }}
+      GHA_DATE_TAG: ${{ needs.validate-source.outputs.date-tag }}
+      UPSTREAM_ID: ${{ needs.validate-source.outputs.upstream-id }}
+      GHA_OPFLEX_BUILD_PHASE: runtime
+      EXPECTED_OPFLEX_BASE_DIGEST: ${{ needs.validate-source.outputs.base-digest }}
+      CI_ARTIFACT_DIR: ci-artifacts
+      CI_EVIDENCE_MODE: prepared-v1
+      CI_SCAN_POLICY: advisory
+
+    steps:
+      - name: Check out validated source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.validate-source.outputs.opflex-commit }}
+          persist-credentials: false
+
+      - name: Set up Java 11 for Genie
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "11"
+          cache: maven
+          cache-dependency-path: genie/pom.xml
+
+      - name: Install status dependencies and clone reviewed CICD scripts
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -m pip install pyyaml pytz
+          cicd_dir="${RUNNER_TEMP}/cicd"
+          [[ "${CICD_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid reviewed CICD SHA"; exit 1; }
+          git init --quiet "${cicd_dir}"
+          git -C "${cicd_dir}" remote add origin https://github.com/noironetworks/cicd.git
+          git -C "${cicd_dir}" fetch --depth=1 origin "${CICD_COMMIT}"
+          git -C "${cicd_dir}" checkout --quiet --detach FETCH_HEAD
+          [[ "$(git -C "${cicd_dir}" rev-parse HEAD)" == "${CICD_COMMIT}" ]] || {
+            echo "::error::Runtime CICD checkout does not match the reviewed pin"; exit 1;
+          }
+          cicd_release="$(sed -nE 's/^RELEASE_TAG="([^"]+)"/\1/p' "${cicd_dir}/travis/globals.sh")"
+          [[ "${cicd_release}" == "${TRAVIS_TAG}" ]] || {
+            echo "::error::CICD release ${cicd_release} does not match ${TRAVIS_TAG}"; exit 1;
+          }
+          {
+            echo "CICD_DIR=${cicd_dir}"
+            echo "DOCKER_CONFIG=${RUNNER_TEMP}/opflex-docker-config"
+            echo "QUAY_NOIRO_DOCKER_CONFIG=${RUNNER_TEMP}/opflex-quay-noiro-docker-config"
+          } >> "${GITHUB_ENV}"
+
+      - name: Verify this is the latest release run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 "${CICD_DIR}/travis/image_publication.py" check-current
+
+      - name: Authenticate to image registries
+        shell: bash
+        env:
+          QUAY_USERNAME: ${{ secrets.QUAY_NOIROLABS_USERNAME }}
+          QUAY_TOKEN: ${{ secrets.QUAY_NOIROLABS_TOKEN }}
+          QUAY_NOIRO_USERNAME: ${{ secrets.QUAY_NOIRO_USERNAME }}
+          QUAY_NOIRO_TOKEN: ${{ secrets.QUAY_NOIRO_TOKEN }}
+          DOCKER_USERNAME: ${{ secrets.DOCKER_NOIRO_USERNAME }}
+          DOCKER_TOKEN: ${{ secrets.DOCKER_NOIRO_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          : "${QUAY_USERNAME:?}" "${QUAY_TOKEN:?}" "${QUAY_NOIRO_USERNAME:?}" \
+            "${QUAY_NOIRO_TOKEN:?}" "${DOCKER_USERNAME:?}" "${DOCKER_TOKEN:?}"
+          install -d -m 700 "${DOCKER_CONFIG}" "${QUAY_NOIRO_DOCKER_CONFIG}"
+          printf '%s' "${QUAY_TOKEN}" | docker login quay.io \
+            --username "${QUAY_USERNAME}" --password-stdin
+          printf '%s' "${DOCKER_TOKEN}" | docker login docker.io \
+            --username "${DOCKER_USERNAME}" --password-stdin
+          printf '%s' "${QUAY_NOIRO_TOKEN}" | DOCKER_CONFIG="${QUAY_NOIRO_DOCKER_CONFIG}" \
+            docker login quay.io --username "${QUAY_NOIRO_USERNAME}" --password-stdin
+
+      - name: Build runtime images through CICD
+        id: build
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "${CI_ARTIFACT_DIR}"
+          # The runtime build archives this checkout. Keep the active log outside it.
+          build_log="${RUNNER_TEMP}/opflex-build-and-publish-runtime.log"
+          trap 'if [[ -f "${build_log}" ]]; then cp -- "${build_log}" "${CI_ARTIFACT_DIR}/build-and-publish-runtime.log"; fi' EXIT
+          SKIP_CICD_STATUS=true "${CICD_DIR}/travis/build-push-opflex-images.sh" \
+            2>&1 | tee "${build_log}"
+
+      - name: Remove registry credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -f -- "${RUNNER_TEMP}/opflex-docker-config/config.json" \
+            "${RUNNER_TEMP}/opflex-quay-noiro-docker-config/config.json"
+
+      - name: Prepare immutable image evidence
+        id: evidence
+        if: ${{ always() && (steps.build.outcome == 'success' || hashFiles('ci-artifacts/image-metadata.jsonl') != '') }}
+        shell: bash
+        env:
+          IMAGE_BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          set -Eeuo pipefail
+          [[ -s "${CI_ARTIFACT_DIR}/image-metadata.jsonl" ]] || {
+            echo "::error::Image build produced no nonempty image metadata"; exit 1;
+          }
+          args=()
+          if [[ "${IMAGE_BUILD_OUTCOME}" == success ]]; then
+            args+=(--expected-images "opflex")
+          fi
+          python3 "${CICD_DIR}/travis/ci_evidence.py" prepare-images \
+            --metadata "${CI_ARTIFACT_DIR}/image-metadata.jsonl" \
+            --bundle "${CI_ARTIFACT_DIR}/status-bundle" \
+            --release-tag "${TRAVIS_TAG}" --source-repository "${GITHUB_REPOSITORY}" \
+            --source-sha "${TRAVIS_COMMIT}" --run-id "${GITHUB_RUN_ID}" \
+            --run-number "${GITHUB_RUN_NUMBER}" --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --run-url "${TRAVIS_JOB_WEB_URL}" --trigger-tag "${GITHUB_REF_NAME}" \
+            --expected-build-base-digest "${EXPECTED_OPFLEX_BASE_DIGEST}" \
+            --upstream-id "${UPSTREAM_ID}" ${args[@]+"${args[@]}"}
+          echo "prepared=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload runtime build logs and status evidence
+        id: logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: opflex-runtime-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
+  publish-status:
+    name: Publish retained image status
+    needs: [validate-source, build-runtime]
+    if: ${{ !cancelled() && needs.validate-source.outputs.skip-status == 'false' && needs.build-runtime.outputs.status-artifact != '' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    concurrency:
+      group: ${{ format('opflex-runtime-{0}', needs.validate-source.outputs.release-tag) }}
+      queue: max
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TRAVIS_TAG: ${{ needs.validate-source.outputs.release-tag }}
+      TRAVIS_COMMIT: ${{ needs.validate-source.outputs.opflex-commit }}
+      EVIDENCE_RUN_ATTEMPT: ${{ needs.build-runtime.outputs.evidence-run-attempt }}
+      GHA_TRIGGER_TAG: ${{ github.ref_name }}
+      CI_EXPECTED_TAG_OBJECT: ${{ needs.validate-source.outputs.tag-object }}
+    steps:
+      - name: Download retained build evidence
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: ${{ needs.build-runtime.outputs.status-artifact }}
+          path: ci-artifacts
+      - name: Check out reviewed status writer
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: noironetworks/cicd
+          ref: ${{ env.CICD_COMMIT }}
+          path: cicd
+          persist-credentials: false
+      - name: Verify status writer and install dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ "$(git -C cicd rev-parse HEAD)" == "${CICD_COMMIT}" ]] || {
+            echo "::error::CICD checkout does not match reviewed pin"; exit 1;
+          }
+          python3 -m pip install 'PyYAML==6.0.2'
+      - name: Verify this is the latest release run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 "cicd/travis/image_publication.py" check-current
+      - name: Publish prepared image status
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TRAVIS_TAGGER: ${{ secrets.GITHUBACTIONS_TAGGER }}
+        run: |
+          set -Eeuo pipefail
+          python3 "cicd/travis/ci_evidence.py" publish \
+            --bundle ci-artifacts/status-bundle \
+            --expected-release-tag "${TRAVIS_TAG}" --expected-kind images \
+            --expected-stream "${TRAVIS_TAG}.z" \
+            --expected-source-repository "${GITHUB_REPOSITORY}" --expected-source-sha "${TRAVIS_COMMIT}" \
+            --expected-cicd-sha "${CICD_COMMIT}" --expected-run-id "${GITHUB_RUN_ID}" \
+            --expected-run-attempt "${EVIDENCE_RUN_ATTEMPT}" --expected-images "opflex" \
+            --repository https://github.com/noironetworks/cicd-status.git --branch main
