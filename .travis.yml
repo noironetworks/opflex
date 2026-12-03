@@ -1,3 +1,5 @@
+# Retired CI entrypoint. GitHub Actions owns builds.
+if: "false"
 language: c++
 compiler:
   - gcc
