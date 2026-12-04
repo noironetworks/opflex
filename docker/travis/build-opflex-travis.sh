@@ -116,18 +116,25 @@ else
     #docker push $DOCKER_HUB_ID/opflex-build-base:$DOCKER_TAG
     #docker pull quay.io/noirolabs/opflex-build-base:sumit-kmr2-test
     BASE_IMAGE_REF="$DOCKER_HUB_ID/opflex-build-base:$DOCKER_TAG"
-    docker pull "${BASE_IMAGE_REF}"
+    OPFLEX_BASE_BUILD_ARGS=()
     if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
-      : "${EXPECTED_OPFLEX_BASE_DIGEST:?EXPECTED_OPFLEX_BASE_DIGEST is required}"
-      [[ "${EXPECTED_OPFLEX_BASE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
-        echo "Invalid expected opflex-build-base digest ${EXPECTED_OPFLEX_BASE_DIGEST}" >&2
+      [[ "${EXPECTED_OPFLEX_BASE_DIGEST:-}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+        echo "Invalid expected opflex-build-base digest" >&2
         exit 1
       }
-      ACTUAL_BASE_REPODIGEST=$(docker image inspect \
-        --format='{{index .RepoDigests 0}}' "${BASE_IMAGE_REF}")
-      ACTUAL_BASE_DIGEST="${ACTUAL_BASE_REPODIGEST##*@}"
+      if [[ "${CI_EVIDENCE_MODE:-}" == "prepared-v1" ]]; then
+        BASE_IMAGE_REF="$DOCKER_HUB_ID/opflex-build-base@${EXPECTED_OPFLEX_BASE_DIGEST}"
+        OPFLEX_BASE_BUILD_ARGS=(--build-arg "OPFLEX_BUILD_BASE_IMAGE=${BASE_IMAGE_REF}")
+      fi
+    fi
+    docker pull "${BASE_IMAGE_REF}"
+    if [[ "${GITHUB_ACTIONS:-false}" == "true" ]]; then
+      ACTUAL_BASE_DIGEST="$(docker image inspect \
+        --format='{{range .RepoDigests}}{{println .}}{{end}}' "${BASE_IMAGE_REF}" \
+        | awk -v prefix="${DOCKER_HUB_ID}/opflex-build-base@" \
+          'index($0, prefix) == 1 {print substr($0, length(prefix) + 1)}')"
       [[ "${ACTUAL_BASE_DIGEST}" == "${EXPECTED_OPFLEX_BASE_DIGEST}" ]] || {
-        echo "Pulled base digest ${ACTUAL_BASE_DIGEST}, expected ${EXPECTED_OPFLEX_BASE_DIGEST}" >&2
+        echo "Pulled base digest differs from the expected input" >&2
         exit 1
       }
       printf 'opflex_build_base_ref=%s\nopflex_build_base_digest=%s\n' \
@@ -151,6 +158,7 @@ else
 
     run_logged_docker_build "opflex-build image build" "${BUILD_LOG_DIR}/opflex-build.log" \
       docker build "${PLATFORM_ARGS[@]}" $BUILDARG \
+      ${OPFLEX_BASE_BUILD_ARGS[@]+"${OPFLEX_BASE_BUILD_ARGS[@]}"} \
       --build-arg "DOCKER_HUB_ID=$DOCKER_HUB_ID" \
       --build-arg "DOCKER_TAG=$DOCKER_TAG" $SECOPT \
       -t "$DOCKER_HUB_ID/opflex-build:$DOCKER_TAG" \
