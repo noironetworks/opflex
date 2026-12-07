@@ -73,6 +73,7 @@ make %{?_smp_mflags}
 
 %install
 %make_install
+find %{buildroot} -name '*.la' -delete
 
 %if 0%{?rhel} == 7
 %check
@@ -93,7 +94,6 @@ make %{?_smp_mflags}
 %files devel
 %defattr(-,root,root)
 %{_libdir}/%{name}.so
-%{_libdir}/%{name}.la
 %{_libdir}/%{name}.a
 %{_libdir}/pkgconfig/%{name}.pc
 %{_includedir}/opflex/
