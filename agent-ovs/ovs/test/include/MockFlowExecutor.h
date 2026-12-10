@@ -12,6 +12,7 @@
 
 #include "FlowExecutor.h"
 
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -43,6 +44,11 @@ public:
     virtual bool IsTlvEmpty();
     virtual void Clear();
 
+    // Recording preserves execution order independently of sorted expectations.
+    void startRecording();
+    FlowEdit takeFlowEdits();
+    void failNextFlowWrite(uint8_t tableId);
+
     typedef std::pair<FlowEdit::type, std::string> mod_t;
     typedef std::pair<TlvEdit::type, std::string> tlv_mod_t;
     std::list<mod_t> flowMods;
@@ -54,6 +60,11 @@ public:
     std::mutex flow_mod_mutex;
     bool ignoreGroupMods;
     bool ignoreTlvMods;
+
+private:
+    bool recordingFlowEdits;
+    FlowEdit recordedFlowEdits;
+    std::unordered_set<uint8_t> failedFlowTables;
 };
 
 } // namespace opflexagent

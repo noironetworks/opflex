@@ -48,7 +48,7 @@ void SwitchManager::start(const std::string& swName) {
 
     // Start out in syncing mode to avoid writing to the flow tables;
     // we'll update cached state only.
-    syncing = true;
+    setSyncing(true);
 }
 
 void SwitchManager::connect() {
@@ -87,6 +87,7 @@ void SwitchManager::setMaxFlowTables(int max) {
     flowTables.resize(max);
     recvFlows.resize(max);
     tableDone.resize(max);
+    syncedFlowTables.resize(max);
 }
 
 void SwitchManager::setForwardingTableList(
@@ -398,6 +399,7 @@ void SwitchManager::completeSync() {
             stateHandler->reconcileFlows(flowTables, recvFlows);
         for (size_t i = 0; i < flowTables.size(); ++i) {
             success = flowExecutor.Execute(diffs[i]);
+            syncedFlowTables[i] = success;
             if (!success) {
                 LOG(ERROR) << "[" << connection->getSwitchName() << "] "
                            << "Failed to execute diffs on table=" << i;

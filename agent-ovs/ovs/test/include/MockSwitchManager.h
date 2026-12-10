@@ -32,6 +32,17 @@ public:
     virtual void start(const std::string& swName) {
         connection.reset(new MockSwitchConnection());
     }
+
+    // Opt in to the production startup behavior without changing old fixtures.
+    void startInSync() {
+        setSyncing(true);
+    }
+
+    // Call on the agent IO thread with the fixture's zero sync delay.
+    void reconcile() {
+        enableSync();
+        Connected(connection.get());
+    }
 };
 
 } // namespace opflexagent

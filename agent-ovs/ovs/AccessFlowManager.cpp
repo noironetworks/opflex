@@ -145,6 +145,41 @@ void AccessFlowManager::secGroupSetUpdated(const uri_set_t& secGrps) {
                        [=]() { handleSecGrpSetUpdate(secGrps, id); });
 }
 
+void AccessFlowManager::retainSecGrpSet(const string& uuid,
+                                       const uri_set_t& secGrps) {
+    if (endpointSecGrpSets[uuid].insert(secGrps).second)
+        ++secGrpSetReferences[getSecGrpSetId(secGrps)];
+}
+
+void AccessFlowManager::releaseSecGrpSets(const string& uuid,
+                                         const uri_set_t* keep) {
+    auto ep = endpointSecGrpSets.find(uuid);
+    if (ep == endpointSecGrpSets.end()) return;
+    for (auto it = ep->second.begin(); it != ep->second.end();) {
+        if (keep && *it == *keep) {
+            ++it;
+            continue;
+        }
+        auto ref = secGrpSetReferences.find(getSecGrpSetId(*it));
+        if (--ref->second == 0) {
+            secGrpSetReferences.erase(ref);
+            secGroupSetUpdated(*it);
+        }
+        it = ep->second.erase(it);
+    }
+    if (ep->second.empty()) endpointSecGrpSets.erase(ep);
+}
+
+void AccessFlowManager::completeSync() {
+    if (stopping || !switchManager.wasFlowTableSynced(GROUP_MAP_TABLE_ID))
+        return;
+
+    // These tasks run after SwitchManager leaves its cache-only mode.
+    for (const auto& uuid : unconfirmedEndpointMappings)
+        endpointUpdated(uuid);
+    unconfirmedEndpointMappings.clear();
+}
+
 void AccessFlowManager::configUpdated(const opflex::modb::URI& configURI) {
     if (stopping) return;
     switchManager.enableSync();
@@ -511,14 +546,20 @@ void AccessFlowManager::createStaticFlows() {
 }
 
 void AccessFlowManager::handleEndpointUpdate(const string& uuid) {
+    if (stopping) return;
+    const bool syncing = switchManager.isSyncing();
     LOG(DEBUG) << "Updating endpoint " << uuid;
     shared_ptr<const Endpoint> ep =
         agent.getEndpointManager().getEndpoint(uuid);
     if (!ep) {
-        switchManager.clearFlows(uuid, GROUP_MAP_TABLE_ID);
+        if (!switchManager.clearFlows(uuid, GROUP_MAP_TABLE_ID) || syncing)
+            unconfirmedEndpointMappings.insert(uuid);
         switchManager.clearFlows(uuid, SERVICE_BYPASS_TABLE_ID);
-        if (conntrackEnabled)
-            ctZoneManager.erase(uuid);
+        if (unconfirmedEndpointMappings.count(uuid) == 0) {
+            releaseSecGrpSets(uuid);
+            if (conntrackEnabled)
+                ctZoneManager.erase(uuid);
+        }
         return;
     }
 
@@ -532,8 +573,17 @@ void AccessFlowManager::handleEndpointUpdate(const string& uuid) {
         uplinkPort = switchManager.getPortMapper().FindPort(uplinkIface.get());
     }
 
-    uint32_t secGrpSetId = idGen.getId(ID_NMSPC_SECGROUP_SET,
-                                       getSecGrpSetId(ep->getSecurityGroups()));
+    const uri_set_t& secGrps = ep->getSecurityGroups();
+    const string secGrpsId = getSecGrpSetId(secGrps);
+    if (accessPort != OFPP_NONE && uplinkPort != OFPP_NONE) {
+        // Pin the snapshot's set even if a newer endpoint update has already
+        // removed its desired membership. Prepare its rules before reg0 uses it.
+        const bool prepareSet = secGrpSetReferences.count(secGrpsId) == 0;
+        retainSecGrpSet(uuid, secGrps);
+        if (prepareSet)
+            handleSecGrpSetUpdate(secGrps, secGrpsId);
+    }
+    uint32_t secGrpSetId = idGen.getId(ID_NMSPC_SECGROUP_SET, secGrpsId);
     uint16_t zoneId = -1;
     if (conntrackEnabled) {
         zoneId = ctZoneManager.getId(uuid);
@@ -724,7 +774,14 @@ void AccessFlowManager::handleEndpointUpdate(const string& uuid) {
             }
         }
     }
-    switchManager.writeFlow(uuid, GROUP_MAP_TABLE_ID, el);
+    if (!switchManager.writeFlow(uuid, GROUP_MAP_TABLE_ID, el) || syncing) {
+        unconfirmedEndpointMappings.insert(uuid);
+    }
+    // Retire old sets only after the mapping is confirmed in OVS.
+    if (unconfirmedEndpointMappings.count(uuid) == 0) {
+        releaseSecGrpSets(uuid, accessPort != OFPP_NONE && uplinkPort != OFPP_NONE ?
+                                 &secGrps : nullptr);
+    }
     switchManager.writeFlow(uuid, SERVICE_BYPASS_TABLE_ID, skipServiceFlows);
 }
 
@@ -844,7 +901,8 @@ void AccessFlowManager::handleSecGrpSetUpdate(const uri_set_t& secGrps,
 
     LOG(DEBUG) << "Updating security group set \"" << secGrpsIdStr << "\"";
 
-    if (agent.getEndpointManager().secGrpSetEmpty(secGrps)) {
+    if (agent.getEndpointManager().secGrpSetEmpty(secGrps) &&
+        secGrpSetReferences.count(secGrpsIdStr) == 0) {
         switchManager.clearFlows(secGrpsIdStr, SEC_GROUP_IN_TABLE_ID);
         switchManager.clearFlows(secGrpsIdStr, SEC_GROUP_OUT_TABLE_ID);
         switchManager.clearFlows(secGrpsIdStr, SYS_SEC_GRP_IN_TABLE_ID);
@@ -1363,7 +1421,8 @@ void AccessFlowManager::cleanup() {
 
     auto gcb2 = [=](const std::string&,
                     const std::string& str) -> bool {
-        return secGrpSetIdGarbageCb(agent.getEndpointManager(), str);
+        return secGrpSetReferences.count(str) != 0 ||
+            secGrpSetIdGarbageCb(agent.getEndpointManager(), str);
     };
     idGen.collectGarbage(ID_NMSPC_SECGROUP_SET, gcb2);
 }
