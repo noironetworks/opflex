@@ -12,6 +12,8 @@
 #define OPFLEXAGENT_ACCESSFLOWMANAGER_H_
 
 #include <boost/noncopyable.hpp>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <opflexagent/Agent.h>
 #include <opflexagent/EndpointManager.h>
@@ -107,6 +109,9 @@ public:
     virtual void secGroupUpdated(const opflex::modb::URI&);
     virtual void configUpdated(const opflex::modb::URI& configURI);
 
+    /* Interface: SwitchStateHandler */
+    virtual void completeSync();
+
     /* Interface: PortStatusListener */
     virtual void portStatusUpdate(const std::string& portName,
                                   uint32_t portNo, bool fromDesc);
@@ -189,6 +194,10 @@ private:
     void handlePortStatusUpdate(const std::string& portName, uint32_t portNo);
     void handleSecGrpSetUpdate(const EndpointListener::uri_set_t& secGrps,
                                const std::string& secGrpsId);
+    void retainSecGrpSet(const std::string& uuid,
+                         const EndpointListener::uri_set_t& secGrps);
+    void releaseSecGrpSets(const std::string& uuid,
+                           const EndpointListener::uri_set_t* keep = nullptr);
     void handleDscpQosUpdate(const string& interface, uint8_t dscp);
     bool checkIfSystemSecurityGroup(const string& uri);
     
@@ -198,6 +207,12 @@ private:
     CtZoneManager& ctZoneManager;
     TaskQueue taskQueue;
 
+    // Include sets that a mapping may still reference after a failed write.
+    std::unordered_map<std::string,
+        std::unordered_set<EndpointListener::uri_set_t>> endpointSecGrpSets;
+    std::unordered_map<std::string, size_t> secGrpSetReferences;
+    // A cache-only or failed mapping write cannot release retained sets.
+    std::unordered_set<std::string> unconfirmedEndpointMappings;
     bool conntrackEnabled;
     std::atomic<bool> stopping;
     std::string dropLogIface;

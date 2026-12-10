@@ -99,6 +99,9 @@ public:
      */
     bool isSyncing() { return syncing; }
 
+    /** Result for a flow table, available in the completeSync callback. */
+    bool wasFlowTableSynced(int tableId) const { return syncedFlowTables.at(tableId); }
+
     /**
      * Get the current connection.  Will be NULL if the switch manager
      * is not started
@@ -209,6 +212,9 @@ public:
     void getForwardingTableList(TableDescriptionMap& forwardingTableMap) const;
 
 protected:
+    /** Set cache-only mode before a connection is reconciled. */
+    void setSyncing(bool value) { syncing = value; }
+
     /**
      * Connection for this switch
      */
@@ -294,6 +300,7 @@ private:
 
     std::vector<FlowEntryList> recvFlows;
     std::vector<bool> tableDone;
+    std::vector<bool> syncedFlowTables;
     TlvEntryList recvTlvs;
     std::atomic<bool> tlvTableDone;
 

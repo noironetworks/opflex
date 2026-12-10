@@ -43,11 +43,24 @@ static string canonicalizeGroupEntryStr(const string& entryStr) {
 }
 
 MockFlowExecutor::MockFlowExecutor()
-    : ignoreFlowMods(true), ignoreGroupMods(true), ignoreTlvMods(true) {}
+    : ignoreFlowMods(true), ignoreGroupMods(true), ignoreTlvMods(true),
+      recordingFlowEdits(false) {}
 
 bool MockFlowExecutor::Execute(const FlowEdit& flowEdits) {
     std::lock_guard<std::mutex> guard(flow_mod_mutex);
-    if (ignoreFlowMods) return true;
+    if (recordingFlowEdits) {
+        recordedFlowEdits.edits.insert(recordedFlowEdits.edits.end(),
+                                        flowEdits.edits.begin(),
+                                        flowEdits.edits.end());
+    }
+    bool success = true;
+    for (const FlowEdit::Entry& edit : flowEdits.edits) {
+        if (failedFlowTables.erase(edit.second->entry->table_id) != 0) {
+            success = false;
+            break;
+        }
+    }
+    if (ignoreFlowMods) return success;
 
     FlowEdit editCopy = flowEdits;
     std::sort(editCopy.edits.begin(), editCopy.edits.end());
@@ -78,8 +91,27 @@ bool MockFlowExecutor::Execute(const FlowEdit& flowEdits) {
         ds_clear(strBuf.get());
     }
 
-    return true;
+    return success;
 }
+
+void MockFlowExecutor::startRecording() {
+    std::lock_guard<std::mutex> guard(flow_mod_mutex);
+    recordingFlowEdits = true;
+    recordedFlowEdits.edits.clear();
+}
+
+FlowEdit MockFlowExecutor::takeFlowEdits() {
+    std::lock_guard<std::mutex> guard(flow_mod_mutex);
+    FlowEdit edits;
+    edits.edits.swap(recordedFlowEdits.edits);
+    return edits;
+}
+
+void MockFlowExecutor::failNextFlowWrite(uint8_t tableId) {
+    std::lock_guard<std::mutex> guard(flow_mod_mutex);
+    failedFlowTables.insert(tableId);
+}
+
 bool MockFlowExecutor::Execute(const GroupEdit& groupEdits) {
     std::lock_guard<std::mutex> guard(group_mod_mutex);
     if (ignoreGroupMods) return true;

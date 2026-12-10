@@ -16,12 +16,19 @@
 #include "CtZoneManager.h"
 #include "FlowConstants.h"
 #include "FlowUtils.h"
+#include "ovs-shim.h"
+#include "ovs-ofputil.h"
 
 #include <opflex/modb/Mutator.h>
 #include <modelgbp/gbp/SecGroup.hpp>
 
 #include <memory>
 #include <vector>
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <future>
+#include <sstream>
 
 BOOST_AUTO_TEST_SUITE(AccessFlowManager_test)
 
@@ -249,6 +256,253 @@ enum CaptureReason {
         POLICY_PERMIT=2
     };
 
+class AccessFlowTransitionFixture : public AccessFlowManagerFixture {
+public:
+    void onIO(const std::function<void()>& task) {
+        auto done = std::make_shared<std::promise<void>>();
+        auto result = done->get_future();
+        agent.getAgentIOService().post([task, done]() {
+            try {
+                task();
+                done->set_value();
+            } catch (...) {
+                done->set_exception(std::current_exception());
+            }
+        });
+        BOOST_REQUIRE_MESSAGE(result.wait_for(std::chrono::seconds(5)) ==
+                              std::future_status::ready,
+                              "Agent IO task did not complete");
+        result.get();
+    }
+
+    void drainIO() {
+        // Endpoint work can enqueue set retirement; fence both queue levels.
+        onIO([]() {});
+        onIO([]() {});
+    }
+
+    bool rulesAvailable(const URI& uri) {
+        PolicyManager::rule_list_t rules;
+        agent.getPolicyManager().getSecGroupRules(uri, rules);
+        return !rules.empty();
+    }
+
+    void createAllowGroups() {
+        createObjects();
+        createPolicyObjects();
+        {
+            Mutator mutator(framework, "policyreg");
+            secGrp1 = space->addGbpSecGroup("transition-a");
+            secGrp2 = space->addGbpSecGroup("transition-b");
+            for (const auto& group : {secGrp1, secGrp2}) {
+                group->addGbpSecGroupSubject("subject")
+                    ->addGbpSecGroupRule("rule")
+                    ->setDirection(DirectionEnumT::CONST_BIDIRECTIONAL)
+                    .addGbpRuleToClassifierRSrc(
+                        (group == secGrp1 ? classifier1 : classifier2)
+                            ->getURI().toString());
+            }
+            mutator.commit();
+        }
+        WAIT_FOR(rulesAvailable(secGrp1->getURI()) &&
+                 rulesAvailable(secGrp2->getURI()), 1000);
+        BOOST_REQUIRE(rulesAvailable(secGrp1->getURI()));
+        BOOST_REQUIRE(rulesAvailable(secGrp2->getURI()));
+        drainIO();
+    }
+
+    shared_ptr<Endpoint> portEndpoint(const string& uuid) {
+        const uint32_t access = 42, uplink = 24;
+        auto ep = std::make_shared<Endpoint>(uuid);
+        ep->setAccessInterface(uuid + "-access");
+        ep->setAccessUplinkInterface(uuid + "-uplink");
+        portmapper.setPort(ep->getAccessInterface().get(), access);
+        portmapper.setPort(ep->getAccessUplinkInterface().get(), uplink);
+        portmapper.setPort(access, ep->getAccessInterface().get());
+        portmapper.setPort(uplink, ep->getAccessUplinkInterface().get());
+        return ep;
+    }
+
+    void update(const shared_ptr<Endpoint>& ep) {
+        onIO([this, ep]() { epSrc.updateEndpoint(*ep); });
+        drainIO();
+    }
+
+    uint32_t groupSetId(const Endpoint& ep) {
+        std::ostringstream key;
+        bool first = true;
+        for (const auto& group : ep.getSecurityGroups()) {
+            if (!first) key << ',';
+            key << group.toString();
+            first = false;
+        }
+        return idGen.getId("secGroupSet", key.str());
+    }
+
+    FlowEntryList desiredFlows() {
+        auto flows = std::make_shared<FlowEntryList>();
+        onIO([this, flows]() {
+            for (int table = 0; table < AccessFlowManager::NUM_FLOW_TABLES;
+                 ++table) {
+                FlowEntryList empty;
+                FlowEdit edits;
+                switchManager.diffTableState(table, empty, edits);
+                for (const auto& edit : edits.edits)
+                    flows->push_back(edit.second);
+            }
+        });
+        return *flows;
+    }
+
+    void reconcileFrom(const FlowEntryList& installed) {
+        onIO([this, installed]() {
+            reader.flows = installed;
+            switchManager.reconcile();
+        });
+        drainIO();
+    }
+
+    static bool securityFor(const FlowEdit::Entry& edit, uint32_t setId) {
+        const auto* flow = edit.second->entry;
+        return flow->table_id >= SYS_IN_POL && flow->table_id <= OUT_POL &&
+            flow->match.flow.regs[0] == setId;
+    }
+
+    static bool mappingFor(const FlowEdit::Entry& edit, uint32_t setId) {
+        if (edit.first == FlowEdit::DEL || edit.second->entry->table_id != GRP ||
+            edit.second->entry->priority != 100)
+            return false;
+        std::ostringstream text, load;
+        text << *edit.second;
+        load << "load:0x" << std::hex << setId << "->NXM_NX_REG0[]";
+        return text.str().find(load.str()) != string::npos;
+    }
+
+    static size_t retireCount(const FlowEdit& edits, uint32_t setId) {
+        size_t count = 0;
+        for (const auto& edit : edits.edits)
+            if (edit.first == FlowEdit::DEL && securityFor(edit, setId))
+                ++count;
+        return count;
+    }
+};
+
+BOOST_FIXTURE_TEST_CASE(secgroup_transition_prepares_maps_then_retires,
+                        AccessFlowTransitionFixture) {
+    createAllowGroups();
+    ep0 = portEndpoint("transition-endpoint");
+    ep0->addSecurityGroup(secGrp1->getURI());
+    update(ep0);
+    const uint32_t oldSet = groupSetId(*ep0);
+
+    exec.startRecording();
+    ep0->addSecurityGroup(secGrp2->getURI());
+    const uint32_t newSet = groupSetId(*ep0);
+    update(ep0);
+    const FlowEdit edits = exec.takeFlowEdits();
+    size_t lastPrepare = 0, firstMap = edits.edits.size(), lastMap = 0;
+    size_t firstRetire = edits.edits.size(), prepared = 0, mapped = 0;
+    size_t preparedIngress = 0, preparedEgress = 0;
+    for (size_t i = 0; i < edits.edits.size(); ++i) {
+        const auto& edit = edits.edits[i];
+        if (edit.first == FlowEdit::ADD && securityFor(edit, newSet)) {
+            lastPrepare = i;
+            ++prepared;
+            if (edit.second->entry->table_id == IN_POL) ++preparedIngress;
+            if (edit.second->entry->table_id == OUT_POL) ++preparedEgress;
+        }
+        if (mappingFor(edit, newSet)) {
+            firstMap = std::min(firstMap, i);
+            lastMap = i;
+            ++mapped;
+        }
+        if (edit.first == FlowEdit::DEL && securityFor(edit, oldSet))
+            firstRetire = std::min(firstRetire, i);
+    }
+    BOOST_REQUIRE(prepared > 0);
+    BOOST_REQUIRE(preparedIngress > 0);
+    BOOST_REQUIRE(preparedEgress > 0);
+    BOOST_REQUIRE_EQUAL(mapped, 2);
+    BOOST_REQUIRE(firstRetire < edits.edits.size());
+    BOOST_CHECK(lastPrepare < firstMap);
+    BOOST_CHECK(lastMap < firstRetire);
+}
+
+BOOST_FIXTURE_TEST_CASE(failed_mapping_retains_old_set_until_clean_sync,
+                        AccessFlowTransitionFixture) {
+    createAllowGroups();
+    ep0 = portEndpoint("failed-map-endpoint");
+    ep0->addSecurityGroup(secGrp1->getURI());
+    update(ep0);
+    const uint32_t oldSet = groupSetId(*ep0);
+    FlowEntryList installed = desiredFlows();
+
+    exec.startRecording();
+    exec.failNextFlowWrite(GRP);
+    ep0->addSecurityGroup(secGrp2->getURI());
+    const uint32_t newSet = groupSetId(*ep0);
+    update(ep0);
+    const FlowEdit failed = exec.takeFlowEdits();
+    BOOST_CHECK_EQUAL(retireCount(failed, oldSet), 0);
+    size_t attemptedMappings = 0;
+    for (const auto& edit : failed.edits) {
+        if (mappingFor(edit, newSet)) ++attemptedMappings;
+        // The rule writes succeeded. Only the mapping write was rejected.
+        if (edit.first == FlowEdit::ADD && securityFor(edit, newSet))
+            installed.push_back(edit.second);
+    }
+    BOOST_REQUIRE_EQUAL(attemptedMappings, 2);
+
+    reconcileFrom(installed);
+    const FlowEdit recovered = exec.takeFlowEdits();
+    size_t lastMap = 0, mappings = 0, firstRetire = recovered.edits.size();
+    for (size_t i = 0; i < recovered.edits.size(); ++i) {
+        const auto& edit = recovered.edits[i];
+        if (mappingFor(edit, newSet)) {
+            lastMap = i;
+            ++mappings;
+        }
+        if (edit.first == FlowEdit::DEL && securityFor(edit, oldSet))
+            firstRetire = std::min(firstRetire, i);
+    }
+    BOOST_REQUIRE(mappings > 0);
+    BOOST_REQUIRE(firstRetire < recovered.edits.size());
+    BOOST_CHECK(lastMap < firstRetire);
+}
+
+BOOST_FIXTURE_TEST_CASE(warm_start_caches_existing_endpoint_flows,
+                        AccessFlowTransitionFixture) {
+    ep0 = portEndpoint("warm-endpoint");
+    ep0->addIP("10.0.0.2");
+    ep0->addServiceIP("10.96.0.1");
+    initExpEp(ep0);
+    ADDF(Bldr().table(SVC_BYPASS).priority(10).ip().in(24)
+         .isIpSrc("10.96.0.1").isIpDst("10.0.0.2")
+         .actions().load(OUTPORT, 42)
+         .meta(flow::meta::access_meta::INGRESS_DIR,
+               flow::meta::access_meta::MASK).go(TAP).done());
+    ADDF(Bldr().table(SVC_BYPASS).priority(10).ip().in(42).noVlan()
+         .isIpSrc("10.0.0.2").isIpDst("10.96.0.1")
+         .actions().load(OUTPORT, 24)
+         .meta(flow::meta::access_meta::EGRESS_DIR,
+               flow::meta::access_meta::MASK).go(TAP).done());
+    FlowEntryList installed = expTables[GRP];
+    installed.insert(installed.end(), expTables[SVC_BYPASS].begin(),
+                     expTables[SVC_BYPASS].end());
+    BOOST_REQUIRE_EQUAL(installed.size(), 4);
+
+    onIO([this]() { switchManager.startInSync(); });
+    exec.startRecording();
+    update(ep0);
+    BOOST_CHECK(exec.takeFlowEdits().edits.empty());
+    reconcileFrom(installed);
+    const FlowEdit edits = exec.takeFlowEdits();
+    for (const auto& edit : edits.edits)
+        BOOST_CHECK_MESSAGE(!(edit.first == FlowEdit::DEL &&
+                              (edit.second->entry->table_id == GRP ||
+                               edit.second->entry->table_id == SVC_BYPASS)),
+                            "Warm startup deleted an existing endpoint flow");
+}
 
 BOOST_FIXTURE_TEST_CASE(secGrp, AccessFlowManagerFixture) {
     LOG(DEBUG) << "AccessFlowManagerFixture::secGrp";
