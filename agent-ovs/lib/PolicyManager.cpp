@@ -2629,14 +2629,14 @@ bool PolicyManager::getRoute(
         auto lrtToRrt = localRoute.get()->resolveEpdrLocalRouteToRrtRSrc();
         auto lrtToPrt = localRoute.get()->resolveEpdrLocalRouteToPrtRSrc();
         if(lrtToPrt) {
-            const auto& extNetURI = lrtToPrt.get()->getTargetURI().get();
+            const URI extNetURI = lrtToPrt.get()->getTargetURI().get();
             l3n_map_t::const_iterator it = l3n_map.find(extNetURI);
             if(it != l3n_map.end() && it->second.instContext) {
                 sclass = it->second.instContext.get()->getClassid();
             }
         }
         if(lrtToRrt) {
-            const auto& remoteRtURI = lrtToRrt.get()->getTargetURI().get();
+            const URI remoteRtURI = lrtToRrt.get()->getTargetURI().get();
             route_map_t::const_iterator iter = remote_route_map.find(remoteRtURI);
             if(iter == remote_route_map.end()){
                 return true;
@@ -2660,7 +2660,7 @@ bool PolicyManager::getRoute(
             nhList.clear();
             list<boost::asio::ip::address> newNhList;
             for(auto const &stRoute: lrtToSrt) {
-                const auto& stRouteURI = stRoute->getTargetURI().get();
+                const URI stRouteURI = stRoute->getTargetURI().get();
                 route_map_t::const_iterator iter = static_route_map.find(stRouteURI);
                 if(iter == static_route_map.end()){
                     continue;

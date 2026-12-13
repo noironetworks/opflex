@@ -123,6 +123,7 @@ make %{?_smp_mflags}
 
 %install
 %make_install
+find %{buildroot} -name '*.la' -delete
 install -p -D -m 0644 \
     rpm/opflex-agent.service \
     $RPM_BUILD_ROOT%{_unitdir}/opflex-agent.service
@@ -242,8 +243,6 @@ getent group opflexep >/dev/null || groupadd -r opflexep
 %files devel
 %defattr(-,root,root)
 %{_bindir}/opflex_server
-%{_libdir}/libopflex_agent.la
-%{_libdir}/libopflex_agent_renderer_openvswitch.la
 %{_libdir}/pkgconfig/libopflex_agent.pc
 %{_includedir}/opflexagent/
 

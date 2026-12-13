@@ -6,7 +6,7 @@ includedir=@includedir@
 Name: @PACKAGE@
 Description: OpFlex Framework
 Version: @VERSION@
-Requires.private: libuv
+Requires: libuv
 Libs: -L${libdir} -lopflex 
 Libs.private: @LIBS@
 Cflags: -I${includedir} @BOOST_CPPFLAGS@
