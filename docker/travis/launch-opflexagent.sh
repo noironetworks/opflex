@@ -5,7 +5,7 @@ set -x
 
 PREFIX=/usr/local
 VARDIR=${PREFIX}/var
-LOG_DIR=${VARDIR}/log
+DROP_LOG_DIR=${VARDIR}/lib/opflex-agent-ovs-logs
 OPFLEXAGENT=${PREFIX}/bin/opflex_agent
 OPFLEXAGENT_CONF_PATH=/usr/local/etc/opflex-agent-ovs
 OPFLEXAGENT_REBOOT_CONFD=${VARDIR}/lib/opflex-agent-ovs/reboot-conf.d
@@ -44,8 +44,33 @@ EOF
 fi
 
 if [ -n "$OPFLEXAGENT_DROPLOG_FILE" ]; then
-    DROP_LOG_FILE_PATH="$LOG_DIR/$OPFLEXAGENT_DROPLOG_FILE"
-    touch "$DROP_LOG_FILE_PATH"
+    case "$OPFLEXAGENT_DROPLOG_FILE" in
+        .|..|*[!a-zA-Z0-9_.-]*)
+            echo 'OPFLEXAGENT_DROPLOG_FILE must be a filename using letters, digits, dots, underscores or hyphens.' >&2
+            exit 1
+            ;;
+    esac
+
+    # The mounted node /var/log may be writable by a non-root group.
+    # Keep droplogs under /var/lib in a directory OpFlex controls.
+    if [ -L "$DROP_LOG_DIR" ]; then
+        echo "Droplog directory must not be a symlink: $DROP_LOG_DIR" >&2
+        exit 1
+    fi
+    if [ ! -e "$DROP_LOG_DIR" ]; then
+        install -d -o 0 -g 0 -m 0750 -- "$DROP_LOG_DIR"
+    fi
+    if [ ! -d "$DROP_LOG_DIR" ] || [ "$(stat -c '%u:%g:%a' -- "$DROP_LOG_DIR")" != "0:0:750" ]; then
+        echo "Droplog directory must be owned by root:root with mode 0750: $DROP_LOG_DIR" >&2
+        exit 1
+    fi
+
+    DROP_LOG_FILE_PATH="$DROP_LOG_DIR/$OPFLEXAGENT_DROPLOG_FILE"
+    if [ -L "$DROP_LOG_FILE_PATH" ] || { [ -e "$DROP_LOG_FILE_PATH" ] && [ ! -f "$DROP_LOG_FILE_PATH" ]; }; then
+        echo "Droplog path must be a regular file: $DROP_LOG_FILE_PATH" >&2
+        exit 1
+    fi
+    (umask 027; touch -- "$DROP_LOG_FILE_PATH")
     EXTRA_ARGS="--drop_log=$DROP_LOG_FILE_PATH"
 
     # Background drop log rotation to prevent unbounded file growth.
@@ -65,12 +90,12 @@ ${DROP_LOG_FILE_PATH} {
     notifempty
 }
 LREOF
-    /bin/sh -c "
+    (
         while true; do
-            sleep ${DROPLOG_ROTATE_INTERVAL}
-            logrotate -s \"${LOGROTATE_STATE}\" \"${LOGROTATE_CONF}\"
+            sleep "$DROPLOG_ROTATE_INTERVAL"
+            logrotate -s "$LOGROTATE_STATE" "$LOGROTATE_CONF" || :
         done
-    " &
+    ) &
 
 elif [ "$OPFLEXAGENT_DROPLOG_SYSLOG" = "true" ]; then
     EXTRA_ARGS="--drop_log_syslog"
